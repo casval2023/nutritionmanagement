@@ -389,6 +389,163 @@ elif page == '体重記録':
         df['weight'] = pd.to_numeric(df['weight_kg'], errors='coerce')
         valid = df.dropna(subset=['day', 'weight']).sort_values('day')
         if not valid.empty:
+            st.metric('最新体重', di分の合計は不明と表示します。')
+        with st.form('save_meal'):
+            c1, c2 = st.columns(2)
+            day = c1.date_input('食事日', value=now_jst().date())
+            tm = c2.time_input('食事開始時刻', value=now_jst().time().replace(second=0, microsecond=0))
+            kind = st.selectbox('食事区分', ['朝食', '昼食', '夕食', '間食', 'その他'])
+            meal_name = st.text_input('料理名・メモ', key='meal_name_input')
+            submitted = st.form_submit_button('1人分として食事を確定・保存', type='primary')
+        st.divider()
+        st.subheader('メニューテンプレート登録')
+        st.caption('食事を確定する前に、現在の材料・分量・人数を保存できます。')
+        name = st.text_input('テンプレート名', key='template_name')
+        overwrite = st.checkbox('選択中のテンプレートを上書き', disabled=not bool(tid))
+        if st.button('現在のメニューをテンプレート登録', type='primary', use_container_width=True):
+            if not name.strip():
+                st.error('テンプレート名を入力してください')
+            elif not overwrite and name.strip() in templates['name'].tolist():
+                st.error('同名のテンプレートがあります。別名または上書きを選択してください。')
+            elif overwrite and name.strip() in templates.loc[templates['template_id'] != tid, 'name'].tolist():
+                st.error('別のテンプレートと名前が重複しています')
+            else:
+                record = {'template_id': tid if overwrite and tid else uuid.uuid4().hex, 'name': name.strip(), 'servings': servings, 'ingredients_json': json.dumps([{'food_code': x['food']['food_code'], 'grams': x['grams']} for x in basket], ensure_ascii=False)}
+                remaining = templates[templates['template_id'] != record['template_id']]
+                save_csv(TEMPLATES, TEMPLATE_FIELDS, pd.concat([remaining, pd.DataFrame([record])], ignore_index=True))
+                st.session_state.template_saved = True
+                st.rerun()
+        if submitted:
+            mid = uuid.uuid4().hex
+            meal_dt = datetime.combine(day, tm).isoformat(timespec='seconds')
+            append_csv(MEALS, MEAL_FIELDS, {'meal_id': mid, 'date': day.isoformat(), 'meal_datetime': meal_dt, 'meal_type': kind, 'meal_name': meal_name, 'servings': servings, 'created_at': now_jst().isoformat(timespec='seconds'), **numeric_row(total, servings)})
+            for item in basket:
+                append_csv(ITEMS, ITEM_FIELDS, {'meal_id': mid, 'food_code': item['food']['food_code'], 'food_name': item['food']['food_name'], 'grams': item['grams'], **numeric_row(item['nutrients'], servings)})
+            st.session_state.basket = []
+            st.session_state.meal_saved = True
+            st.rerun()
+
+elif page == '食事履歴':
+    st.header('食事履歴')
+    meals = read_csv(MEALS, MEAL_FIELDS)
+    items = read_csv(ITEMS, ITEM_FIELDS)
+    if meals.empty:
+        st.info('食事履歴がありません')
+    else:
+        st.dataframe(meals.iloc[::-1], hide_index=True, use_container_width=True)
+        selected = st.selectbox('詳細表示・削除する食事', meals.index[::-1].tolist(), format_func=lambda i: f"{meals.at[i, 'meal_datetime'] or meals.at[i, 'date']} {meals.at[i, 'meal_type']} {meals.at[i, 'meal_name']}")
+        mid = meals.at[selected, 'meal_id']
+        st.dataframe(items[items['meal_id'] == mid], hide_index=True, use_container_width=True)
+        st.warning('食事を削除すると、その食事に紐付く血糖記録は「食事未紐付け」に変更されます。血糖測定自体は残ります。')
+        if st.checkbox('この食事の削除を確認') and st.button('食事を削除'):
+            save_csv(MEALS, MEAL_FIELDS, meals[meals['meal_id'] != mid])
+            save_csv(ITEMS, ITEM_FIELDS, items[items['meal_id'] != mid])
+            glucose = read_csv(GLUCOSE, GLUCOSE_FIELDS)
+            glucose.loc[glucose['meal_id'] == mid, 'meal_id'] = ''
+            if GLUCOSE.exists():
+                save_csv(GLUCOSE, GLUCOSE_FIELDS, glucose)
+            st.rerun()
+        download_csv('食事CSVをダウンロード', meals, 'meals.csv', 'export_meals')
+        download_csv('材料CSVをダウンロード', items, 'meal_items.csv', 'export_items')
+
+elif page == '血糖値記録・分析':
+    st.header('血糖値記録・分析')
+    st.caption('指先採血などの手入力を想定。食後時間は食事開始時刻から計算します。')
+    meals = read_csv(MEALS, MEAL_FIELDS)
+    with st.form('glucose_form'):
+        c1, c2 = st.columns(2)
+        day = c1.date_input('測定日', now_jst().date())
+        tm = c2.time_input('測定時刻', now_jst().time().replace(second=0, microsecond=0))
+        glucose_value = st.number_input('血糖値（mg/dL）', min_value=1, max_value=1000, value=100, step=1)
+        timing = st.selectbox('測定タイミング', ['食前', '食後', '空腹時', '就寝前', 'その他'])
+        meal_choices = [''] + meals['meal_id'].tolist()
+        meal_labels = {r['meal_id']: f"{r['meal_datetime'] or r['date']} {r['meal_type']} {r['meal_name']}" for _, r in meals.iterrows()}
+        linked_meal = st.selectbox('関連する食事（任意）', meal_choices, format_func=lambda mid: '紐付けなし' if not mid else meal_labels.get(mid, mid))
+        memo = st.text_input('メモ（運動・体調・服薬など）')
+        submitted = st.form_submit_button('血糖値を保存', type='primary')
+    if submitted:
+        measured = datetime.combine(day, tm)
+        valid = True
+        if linked_meal:
+            row = meals[meals['meal_id'] == linked_meal].iloc[0]
+            meal_dt = pd.to_datetime(row['meal_datetime'], errors='coerce')
+            if pd.notna(meal_dt):
+                if timing == '食後' and measured < meal_dt.to_pydatetime():
+                    st.error('食後の測定時刻が食事開始より前です。時刻または食事を確認してください。')
+                    valid = False
+                elif timing == '食前' and measured > meal_dt.to_pydatetime():
+                    st.error('食前の測定時刻が食事開始より後です。時刻または食事を確認してください。')
+                    valid = False
+        if valid:
+            append_csv(GLUCOSE, GLUCOSE_FIELDS, {'id': uuid.uuid4().hex, 'datetime': measured.isoformat(timespec='seconds'), 'glucose_mg_dl': glucose_value, 'timing': timing, 'meal_id': linked_meal, 'memo': memo})
+            st.success('血糖値を保存しました')
+    glucose = read_csv(GLUCOSE, GLUCOSE_FIELDS)
+    if glucose.empty:
+        st.info('血糖値の記録がありません')
+    else:
+        glucose['measured_at'] = pd.to_datetime(glucose['datetime'], errors='coerce')
+        glucose['value'] = pd.to_numeric(glucose['glucose_mg_dl'], errors='coerce')
+        valid = glucose.dropna(subset=['measured_at', 'value']).sort_values('measured_at')
+        if not valid.empty:
+            c1, c2, c3 = st.columns(3)
+            c1.metric('平均（全測定）', display(valid['value'].mean(), 'mg/dL'))
+            c2.metric('最高（全測定）', display(valid['value'].max(), 'mg/dL'))
+            c3.metric('最低（全測定）', display(valid['value'].min(), 'mg/dL'))
+            st.line_chart(valid.set_index('measured_at')['value'])
+            st.caption('食前・食後など測定条件が混在するため、全測定平均は診断指標ではありません。')
+            st.subheader('食事ごとの食前後比較')
+            comparisons = []
+            for mid, group in valid[valid['meal_id'] != ''].groupby('meal_id'):
+                meal_row = meals[meals['meal_id'] == mid]
+                if meal_row.empty:
+                    continue
+                meal = meal_row.iloc[0]
+                meal_dt = pd.to_datetime(meal['meal_datetime'], errors='coerce')
+                if pd.isna(meal_dt):
+                    continue
+                before = group[(group['timing'] == '食前') & (group['measured_at'] <= meal_dt) & (group['measured_at'] >= meal_dt - pd.Timedelta(minutes=30))]
+                after = group[(group['timing'] == '食後') & (group['measured_at'] >= meal_dt + pd.Timedelta(minutes=30)) & (group['measured_at'] <= meal_dt + pd.Timedelta(minutes=150))]
+                if before.empty or after.empty:
+                    continue
+                baseline = before.iloc[-1]['value']
+                for _, measurement in after.iterrows():
+                    minutes = (measurement['measured_at'] - meal_dt).total_seconds() / 60
+                    comparisons.append({'食事日時': meal_dt, '料理名': meal['meal_name'], '糖質(g/人)': num(meal['sugar']), '炭水化物(g/人)': num(meal['carbs']), '食後経過(分)': round(minutes), '食前(mg/dL)': baseline, '食後(mg/dL)': measurement['value'], '変化量(mg/dL)': measurement['value'] - baseline})
+            if comparisons:
+                comp = pd.DataFrame(comparisons)
+                st.dataframe(comp, hide_index=True, use_container_width=True)
+                st.scatter_chart(comp.dropna(subset=['糖質(g/人)']), x='糖質(g/人)', y='変化量(mg/dL)') if comp['糖質(g/人)'].notna().any() else st.info('糖質データがないため散布図を表示できません。')
+                st.caption('食前は食事開始30分前以内、食後は開始30〜150分後の実測値を対象とします。食後の経過時間が異なるデータの単純比較には注意してください。')
+            else:
+                st.info('同じ食事に紐付いた食前30分以内と食後30〜150分の測定がそろうと比較を表示します。')
+        st.subheader('測定履歴')
+        st.dataframe(glucose[GLUCOSE_FIELDS].iloc[::-1], hide_index=True, use_container_width=True)
+        options = glucose.iloc[::-1]
+        selected = st.selectbox('削除対象', options['id'].tolist(), format_func=lambda rid: f"{options.loc[options['id'] == rid, 'datetime'].iloc[0]} / {options.loc[options['id'] == rid, 'glucose_mg_dl'].iloc[0]} mg/dL")
+        if st.checkbox('血糖記録の削除を確認') and st.button('選択した血糖記録を削除'):
+            save_csv(GLUCOSE, GLUCOSE_FIELDS, glucose[glucose['id'] != selected])
+            st.rerun()
+        download_csv('血糖値CSVをダウンロード', glucose[GLUCOSE_FIELDS], 'glucose_records.csv', 'export_glucose')
+
+elif page == '体重記録':
+    st.header('体重記録')
+    with st.form('weight_form'):
+        day = st.date_input('測定日', now_jst().date())
+        weight = st.number_input('体重（kg）', min_value=1.0, max_value=400.0, value=60.0, step=0.1)
+        fat = st.number_input('体脂肪率（%）※0は未入力', min_value=0.0, max_value=100.0, value=0.0, step=0.1)
+        memo = st.text_input('メモ')
+        submitted = st.form_submit_button('体重を保存', type='primary')
+    if submitted:
+        append_csv(WEIGHTS, WEIGHT_FIELDS, {'id': uuid.uuid4().hex, 'date': day.isoformat(), 'weight_kg': weight, 'body_fat_pct': fat if fat > 0 else '', 'memo': memo})
+        st.success('体重を保存しました')
+    df = read_csv(WEIGHTS, WEIGHT_FIELDS)
+    if df.empty:
+        st.info('体重記録がありません')
+    else:
+        df['day'] = pd.to_datetime(df['date'], errors='coerce')
+        df['weight'] = pd.to_numeric(df['weight_kg'], errors='coerce')
+        valid = df.dropna(subset=['day', 'weight']).sort_values('day')
+        if not valid.empty:
             st.metric('最新体重', di=0))
         glucose_value = st.number_input('血糖値（mg/dL）', min_value=1, max_value=1000, value=100, step=1)
         timing = st.selectbox('測定タイミング', ['食前', '食後', '空腹時', '就寝前', 'その他'])
