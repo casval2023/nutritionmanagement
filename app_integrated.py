@@ -10,6 +10,8 @@ import csv
 import uuid
 import json
 import math
+import unicodedata
+import re
 import pandas as pd
 import streamlit as st
 
@@ -24,6 +26,8 @@ ITEMS = DATA / 'meal_items.csv'
 WEIGHTS = DATA / 'weight_records.csv'
 GLUCOSE = DATA / 'glucose_records.csv'
 TEMPLATES = DATA / 'meal_templates.csv'
+FAVORITES = DATA / 'food_favorites.csv'
+FAVORITE_FIELDS = ['food_code']
 TEMPLATE_FIELDS = ['template_id', 'name', 'servings', 'ingredients_json']
 
 # 日本食品標準成分表（八訂）増補2023年の列名
@@ -146,8 +150,54 @@ def download_csv(label, df, filename, key):
     st.download_button(label, df.to_csv(index=False).encode('utf-8-sig'), filename, 'text/csv', key=key)
 
 
+def normalize_search(value):
+    value = unicodedata.normalize('NFKC', str(value)).casefold()
+    return ''.join(chr(ord(c)-96) if 'ァ' <= c <= 'ヶ' else c for c in value)
+
+
+# 日常名称 → 正式名称の検索語（AND条件）
+SEARCH_ALIASES = {
+    '玄米ごはん': '水稲めし 玄米', '白ごはん': '水稲めし 精白米 うるち米',
+    '白ご飯': '水稲めし 精白米 うるち米', 'ごはん': '水稲めし', 'ご飯': '水稲めし',
+    '白米': '精白米', '鶏むね肉': 'にわとり むね', '鶏むね': 'にわとり むね',
+    '鶏胸肉': 'にわとり むね', '鶏もも肉': 'にわとり もも', '鶏もも': 'にわとり もも',
+    'ささみ': 'にわとり ささみ', '鶏肉': 'にわとり', '豚バラ肉': 'ぶた ばら',
+    '豚バラ': 'ぶた ばら', '豚肉': 'ぶた', '牛肉': 'うし',
+    'ゆで卵': '鶏卵 全卵 ゆで', '卵': '鶏卵', 'たまご': '鶏卵',
+    '鮭': 'さけ', '鯖': 'さば', '鯵': 'あじ', '鮪': 'まぐろ',
+    '人参': 'にんじん', '玉ねぎ': 'たまねぎ', '玉葱': 'たまねぎ',
+    '大根': 'だいこん', '白菜': 'はくさい', '胡瓜': 'きゅうり',
+    '納豆': '納豆', '豆腐': '豆腐', '牛乳': '牛乳',
+}
+
+
+def search_foods(foods, query, favorites, history, mode):
+    q = normalize_search(query).strip()
+    aliases = {normalize_search(k): normalize_search(v) for k,v in SEARCH_ALIASES.items()}
+    pattern = '|'.join(re.escape(k) for k in sorted(aliases, key=len, reverse=True))
+    expanded = re.sub(pattern, lambda m: ' '+aliases[m.group()]+' ', q)
+    names = foods['food_name'].map(normalize_search)
+    codes = foods['food_code'].astype(str)
+    mask = pd.Series(True, index=foods.index)
+    for token in expanded.split():
+        mask &= names.str.contains(token, regex=False) | codes.str.contains(token, regex=False)
+    if q:
+        mask |= names.str.contains(q, regex=False) | codes.eq(q)
+    if mode == 'お気に入り':
+        mask &= codes.isin(favorites)
+    if mode == '使用履歴':
+        mask &= codes.isin(history)
+    result = foods.loc[mask].copy()
+    preferred = {'ごはん':'01088','ご飯':'01088','白米':'01088','白ごはん':'01088','白ご飯':'01088','玄米ごはん':'01085','牛乳':'13003','ゆで卵':'12005'}
+    result['_exact'] = result['food_code'].eq(q).astype(int)
+    result['_preferred'] = result['food_code'].eq(preferred.get(q,'')).astype(int)
+    result['_favorite'] = result['food_code'].isin(favorites).astype(int)
+    result['_frequency'] = result['food_code'].map(history).fillna(0)
+    return result.sort_values(['_exact','_preferred','_favorite','_frequency'], ascending=False, kind='stable')
+
+
 st.title('栄養計算・食事・血糖値・体重管理')
-st.caption('Ver.7｜食品成分：日本食品標準成分表（八訂）増補2023年｜保存方式：CSV')
+st.caption('Ver.8｜食品成分：日本食品標準成分表（八訂）増補2023年｜保存方式：CSV')
 foods = load_foods()
 page = st.sidebar.radio('メニュー', ['栄養計算・食事登録', '食事履歴', '血糖値記録・分析', '体重記録', '統合分析', '独自食品管理', 'CSVバックアップ'])
 
@@ -192,16 +242,26 @@ if page == '栄養計算・食事登録':
             if st.checkbox('選択したテンプレートの削除を確認', key='template_delete_confirm') and st.button('テンプレート削除'):
                 save_csv(TEMPLATES, TEMPLATE_FIELDS, templates[templates['template_id'] != tid])
                 st.rerun()
-    query = st.text_input('食品名・食品番号で検索', placeholder='例：ごはん、鶏、1001')
-    if query.strip():
-        matches = foods[foods['food_name'].str.contains(query.strip(), case=False, regex=False, na=False) | foods['food_code'].str.contains(query.strip(), case=False, regex=False, na=False)]
-    else:
-        matches = foods.head(150)
+    query = st.text_input('食品名・食品番号で検索', placeholder='例：ごはん、鶏むね 皮なし、01088')
+    mode = st.radio('検索対象', ['すべて', 'お気に入り', '使用履歴'], horizontal=True)
+    favorite_df = read_csv(FAVORITES, FAVORITE_FIELDS)
+    favorites = set(favorite_df['food_code'])
+    history = read_csv(ITEMS, ITEM_FIELDS).drop_duplicates(['meal_id','food_code'])['food_code'].value_counts().to_dict()
+    matches = search_foods(foods, query, favorites, history, mode)
+    st.caption(f'{len(matches)}件｜お気に入り・使用頻度を優先表示')
     if matches.empty:
         st.warning('該当する食品がありません')
     else:
         indices = matches.index.tolist()
         selected = st.selectbox('食品', indices, format_func=lambda i: f"{foods.at[i, 'food_name']} [{foods.at[i, 'food_code']}]" )
+        code = str(foods.at[selected, 'food_code'])
+        if st.button('★ お気に入り解除' if code in favorites else '☆ お気に入り登録'):
+            if code in favorites:
+                favorites.remove(code)
+            else:
+                favorites.add(code)
+            save_csv(FAVORITES, FAVORITE_FIELDS, pd.DataFrame({'food_code': sorted(favorites)}))
+            st.rerun()
         grams = st.number_input('使用量（可食部 g）', min_value=0.1, value=100.0, step=10.0)
         if st.button('材料を追加', type='primary'):
             food = foods.loc[selected].to_dict()
@@ -482,7 +542,7 @@ elif page == '独自食品管理':
 elif page == 'CSVバックアップ':
     st.header('CSVバックアップ・復元')
     st.warning('Streamlit Community Cloudではアプリ内CSVの永続保存は保証されません。定期的にバックアップしてください。また、ログイン制御がない公開アプリでは個人の健康記録が他の利用者に見える可能性があります。')
-    files = {'メニューテンプレート': (TEMPLATES, TEMPLATE_FIELDS), '独自食品': (CUSTOM, FOOD_FIELDS), '食事履歴': (MEALS, MEAL_FIELDS), '食事材料': (ITEMS, ITEM_FIELDS), '血糖値': (GLUCOSE, GLUCOSE_FIELDS), '体重': (WEIGHTS, WEIGHT_FIELDS)}
+    files = {'お気に入り食品': (FAVORITES, FAVORITE_FIELDS), 'メニューテンプレート': (TEMPLATES, TEMPLATE_FIELDS), '独自食品': (CUSTOM, FOOD_FIELDS), '食事履歴': (MEALS, MEAL_FIELDS), '食事材料': (ITEMS, ITEM_FIELDS), '血糖値': (GLUCOSE, GLUCOSE_FIELDS), '体重': (WEIGHTS, WEIGHT_FIELDS)}
     for label, (path, fields) in files.items():
         with st.expander(label):
             df = read_csv(path, fields)
